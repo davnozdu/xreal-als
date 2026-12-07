@@ -37,12 +37,14 @@
 
 ## Установка на очки
 
-### 1. Скопировать `xreal_als`
+### 1. Скопировать `xreal_als` и автозапуск демона (`S52-alsd`)
 ```sh
 scp dist/xreal_als root@169.254.1.1:/usrdata/opt/bin/xreal_als
-ssh root@169.254.1.1 'chmod +x /usrdata/opt/bin/xreal_als && /usrdata/opt/bin/xreal_als'
-# Пример вывода: ALS 260 0.933 93.3 33.33 3.00
+scp S52-alsd root@169.254.1.1:/usrdata/opt/init.d/S52-alsd
+ssh root@169.254.1.1 'chmod +x /usrdata/opt/bin/xreal_als /usrdata/opt/init.d/S52-alsd && nohup /usrdata/opt/bin/xreal_als --daemon >/dev/null 2>&1 &'
 ```
+
+В режиме `--daemon` процесс висит в памяти с 0% CPU на UNIX-сокете `/tmp/xreal_als.sock` с уже открытым Binder IPC (экономит ~70 мс на каждом замере). Кадры обрабатываются только в RAM (буфер VB освобождается сразу) и никогда не сохраняются на диск. Также поддерживается разовый CLI-запуск `/usrdata/opt/bin/xreal_als` для ручной проверки.
 
 ### 2. (Опционально, но рекомендуется) Пропатчить `/lib/libcamera_service.so`
 ```sh

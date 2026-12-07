@@ -1,0 +1,3 @@
+#!/bin/sh
+[ -n "$(pidof xreal_als)" ] && exit 0
+exec /usrdata/opt/bin/xreal_als --daemon
