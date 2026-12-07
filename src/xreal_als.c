@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -431,6 +432,7 @@ static int do_probe(char *out, size_t out_sz, int do_vis) {
     }
     for (int i = 0; i < 60 && !g_done; i++) usleep(20000);
     pStop();
+    cam_deinit(); /* always release rgbClientServer so other apps / restarts never hit ret:5 */
 
     if (!g_done) return -1;
     if (do_vis) process_visual_drift();
@@ -458,9 +460,11 @@ static int run_daemon(void) {
     }
 
     init_drift_shm();
-    (void)cam_init();
 
     while (!g_stop_daemon) {
+        struct pollfd pf = {.fd = sfd, .events = POLLIN};
+        int r = poll(&pf, 1, 500);
+        if (r <= 0) continue;
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
         char resp[128];
