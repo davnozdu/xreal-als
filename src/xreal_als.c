@@ -370,13 +370,13 @@ static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
         if (gain_x < 0.25) gain_x = 0.25;
         double lux = (ym < 1.0 ? 1.0 : ym) / (exp_ms * gain_x);
 
-        /* Map log2(lux) from [-3.6 (dark), +5.3 (daylight)] -> OLED [100..500] */
+        /* Map log2(lux) from [+0.2 (dark room, ~1.15 lux), +5.3 (daylight, ~40 lux)] -> OLED [240..500] (48%..100%) */
         double ev = log(lux) / 0.6931471805599453;
-        double t = (ev - (-3.6)) / (5.3 - (-3.6));
+        double t = (ev - 0.2) / (5.3 - 0.2);
         if (t < 0.0) t = 0.0;
         if (t > 1.0) t = 1.0;
-        int target = 100 + (int)(t * 400.0 + 0.5);
-        g_target = clamp_int(((target + 5) / 10) * 10, 100, 500);
+        int target = 240 + (int)(t * 260.0 + 0.5);
+        g_target = clamp_int(((target + 5) / 10) * 10, 240, 500);
         g_lux = lux;
         g_ym = ym;
         g_exp_ms = exp_ms;
