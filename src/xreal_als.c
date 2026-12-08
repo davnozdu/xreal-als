@@ -470,8 +470,11 @@ static int camera_is_plugged(void) {
 enum { ST_META = 0, ST_IMAGE = 1, ST_PHOTO = 2, ST_STREAM = 3 };
 
 /* ---- общий кадровый буфер для жестов/трекинга (единственный владелец камеры — этот демон) ----
- * Клиент (htd) просит "STREAM <res>", читает /dev/shm/xreal_frame и не открывает камеру сам. */
-#define STREAM_SHM_PATH "/dev/shm/xreal_frame"
+ * Клиент (htd) просит "STREAM <res>", читает /dev/shm/xreal_camstream и не открывает камеру сам.
+ * НЕ /dev/shm/xreal_frame: это имя занято кадрами приложений для dpgdc (xreal_frame.h, "XRF1").
+ * Пока поток идёт, замер света камеру не трогает (отдаёт последний ответ), PHOTO поток
+ * останавливает и после снимка поднимает снова. */
+#define STREAM_SHM_PATH "/dev/shm/xreal_camstream"
 #define STREAM_SLOT_MAX (2064 * 1552 * 2)        /* Y+UV на слот: хватает на 2016x1512 */
 typedef struct {
     volatile uint32_t seq;      /* чётный/нечётный = номер слота */
@@ -507,7 +510,7 @@ static void stream_publish(const uint8_t *y, int w, int h, int st, const uint8_t
     stream_hdr_t *hd = (stream_hdr_t *)g_stream_map;
     hd->w = (uint32_t)w; hd->h = (uint32_t)h; hd->stride = (uint32_t)st;
     hd->uv_stride = (uint32_t)ust; hd->y_bytes = (uint32_t)yb; hd->uv_bytes = (uint32_t)ub;
-    hd->fmt = 1;   /* NV12-подобно: Y плоскость + UV плоскость */
+    hd->fmt = uv ? 1 : 0;   /* 1 = Y + UV плоскость, 0 = только Y (UV залит 128) */
     static int logged;
     if (!logged) { logged = 1; fprintf(stderr, "[als] stream frame %dx%d st=%d uv=%d\n", w, h, st, ust); }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -803,15 +806,17 @@ static int photo_hires_set(int hires) {
     return rc;
 }
 
-static void stream_frame(const als_rgb_frame_t *info) {
+static void stream_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     int w = (int)info->width, h = (int)info->height;
-    int st = info->stride ? (int)info->stride : w;
+    /* как photo_frame/image_frame: ext[6]=1 — сжатые CF50-тайлы (не картинка), stride в ext[15] */
+    if (ext && ext[6] != 0) return;
+    int st = (ext && ext[15] >= (uint32_t)w && ext[15] <= 8192) ? (int)ext[15] : w;
     const uint8_t *y = (const uint8_t *)info->vir_addr;
-    size_t y_end = (size_t)st * h;
+    if (info->data_size && info->data_size < (size_t)st * h) return;
     int ust = st / 2;
-    const uint8_t *uv = NULL;
-    if (info->data_size >= y_end + (size_t)ust * (h / 2)) uv = y + y_end;
-    stream_publish(y, w, h, st, uv, ust);
+    /* Только Y: у res 9 цветность planar 4:2:0 со смещениями (см. photo_frame), за Y_end лежит
+     * не UV-плоскость. Трекингу рук нужен серый кадр. */
+    stream_publish(y, w, h, st, NULL, ust);
 }
 
 static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
@@ -820,7 +825,7 @@ static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
     if (!g_done && info && info->vir_addr) {
         if (g_stage == ST_META) meta_frame(info);
         else if (g_stage == ST_PHOTO) photo_frame(info, (const uint32_t *)ext);
-        else if (g_stage == ST_STREAM) stream_frame(info);
+        else if (g_stage == ST_STREAM) stream_frame(info, (const uint32_t *)ext);
         else image_frame(info, (const uint32_t *)ext);
     }
     if (g_rel_frame) g_rel_frame(handle);
@@ -887,6 +892,8 @@ static int run_stage(int stage, int res, int timeout_ms) {
     return g_done ? 0 : -1;
 }
 
+static char g_last_probe[128];
+static int  g_last_probe_len = 0;
 static pthread_t g_stream_th;
 static int g_stream_running = 0;
 
@@ -1023,6 +1030,7 @@ static int run_daemon(void) {
          *   - "PHOTO <path>\n" -> serialized color capture via the same camera owner */
         char req[256];
         int is_photo = 0;
+        int resume_stream = 0;
         struct pollfd cpf = {.fd = cfd, .events = POLLIN};
         int photo_res = 9;
         if (poll(&cpf, 1, 25) > 0 && (cpf.revents & POLLIN)) {
@@ -1055,6 +1063,7 @@ static int run_daemon(void) {
                 continue;
             }
             if (rn > 6 && strncmp(req, "PHOTO ", 6) == 0) {
+                resume_stream = g_stream_running;
                 stream_stop();   /* один владелец камеры: фото важнее потока */
                 req[rn] = 0;
                 char *nl = strpbrk(req + 6, "\r\n");
@@ -1082,8 +1091,17 @@ static int run_daemon(void) {
             else
                 len = snprintf(resp, sizeof(resp), "ERR %d\n", rc);
             g_photo_path = NULL;
+            if (resume_stream) stream_start(g_stream_res);
+        } else if (g_stream_running) {
+            /* камера занята потоком: второй run_stage в этом потоке перехватил бы g_stage и
+             * сделал pStop()/cam_deinit() — поток бы умер. Отдаём последний замер. */
+            len = g_last_probe_len > 0 ? snprintf(resp, sizeof(resp), "%s", g_last_probe)
+                                       : snprintf(resp, sizeof(resp), "ERR busy\n");
         } else {
             len = do_probe(resp, sizeof(resp), 1);
+            if (len > 0 && (size_t)len < sizeof(g_last_probe)) {
+                memcpy(g_last_probe, resp, (size_t)len + 1); g_last_probe_len = len;
+            }
         }
         if (len > 0) {
             ssize_t wr = write(cfd, resp, (size_t)len);
