@@ -1071,7 +1071,10 @@ static int run_daemon(void) {
             (void)run_stage(ST_META, 2, 1000);
             /* res 9 photos use the 2880x2088 native crop when media_service can be patched;
              * otherwise (or for PHOTOR debug modes) the stock stream is used. Always restored. */
-            int hires = (photo_res == 9 && photo_hires_set(1) == 0);
+            /* OFF by default: on 2026-12-08 the 5th 2880x2088 capture crashed media_service
+             * (stream_control0 NULL write, display dead). Opt-in for experiments only. */
+            int hires = (photo_res == 9 && access("/usrdata/opt/var/als_photo_hires", F_OK) == 0 &&
+                         photo_hires_set(1) == 0);
             int rc = run_stage(ST_PHOTO, photo_res, hires ? 8000 : (photo_res == 9 ? 3200 : 6000));
             if (hires && photo_hires_set(0) != 0) photo_hires_set(0); /* one retry, never leave it flipped */
             if (rc == 0 && g_photo_rc == 0)
