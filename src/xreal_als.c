@@ -595,9 +595,57 @@ static inline uint8_t photo_clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
+/* Fast path: firmware libjpeg-turbo 3.0.3 (NEON) straight from the I420 planes, no RGB pass.
+ * There is no hardware JPEG encoder on this firmware (no venc block in the kernel). The camera
+ * output is full-range BT.601 = JFIF, so the planes go in as they are. */
+static int tj_save_i420(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                        int w, int h, int sy, int sc, int quality) {
+    static int tried;
+    static void *(*tinit)(int);
+    static int (*tset)(void *, int, int);
+    static int (*tplanes)(void *, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *);
+    static void (*tfree)(void *);
+    static void (*tdestroy)(void *);
+    if (!tried) {
+        tried = 1;
+        void *lib = dlopen("libturbojpeg.so.0", RTLD_NOW);
+        if (!lib) lib = dlopen("/lib/libturbojpeg.so", RTLD_NOW);
+        if (lib) {
+            tinit    = (void *(*)(int))dlsym(lib, "tj3Init");
+            tset     = (int (*)(void *, int, int))dlsym(lib, "tj3Set");
+            tfree    = (void (*)(void *))dlsym(lib, "tj3Free");
+            tdestroy = (void (*)(void *))dlsym(lib, "tj3Destroy");
+            tplanes  = (int (*)(void *, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *))
+                       dlsym(lib, "tj3CompressFromYUVPlanes8");
+            if (!tinit || !tset || !tfree || !tdestroy) tplanes = NULL;
+        }
+    }
+    if (!tplanes) return -1;
+    void *hd = tinit(0 /* TJINIT_COMPRESS */);
+    if (!hd) return -1;
+    int rc = -1;
+    if (tset(hd, 3 /* TJPARAM_QUALITY */, quality) == 0 && tset(hd, 4 /* TJPARAM_SUBSAMP */, 2 /* TJSAMP_420 */) == 0) {
+        const unsigned char *pl[3] = { y, u, v };
+        int st[3] = { sy, sc, sc };
+        unsigned char *jpg = NULL;
+        size_t jsz = 0;
+        if (tplanes(hd, pl, w, st, h, &jpg, &jsz) == 0 && jpg && jsz > 0) {
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                rc = (fwrite(jpg, 1, jsz, f) == jsz) ? 0 : -1;
+                if (fclose(f) != 0) rc = -1;
+            }
+        }
+        if (jpg) tfree(jpg);
+    }
+    tdestroy(hd);
+    return rc;
+}
+
 static int save_yuv_jpeg(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
                          int w, int h, int sy, int sc, int subsamp, int quality) {
     (void)subsamp;
+    if (tj_save_i420(path, y, u, v, w, h, sy, sc, quality) == 0) return 0;
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3);
     if (!rgb) return -1;
     for (int j = 0; j < h; j++) {
