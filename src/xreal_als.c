@@ -464,8 +464,10 @@ static int camera_is_plugged(void) {
 #define DARK_REUSE_NS  (75ull * 1000000000ull) /* stage B at most every 75 s when pinned */
 #define DRIFT_MIN_NS   (70ull * 1000000000ull) /* anti-drift picture at most every 70 s */
 
-enum { ST_META = 0, ST_IMAGE = 1 };
+enum { ST_META = 0, ST_IMAGE = 1, ST_PHOTO = 2 };
 static volatile int g_stage = ST_META;
+static const char *g_photo_path = NULL;
+static int g_photo_w = 0, g_photo_h = 0, g_photo_rc = -1;
 static int    g_st_frames = 0;
 static uint32_t g_last_exp_ns = 0, g_last_gain = 0;
 static int    g_stable = 0;
@@ -530,11 +532,130 @@ static void image_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     g_done = 1;
 }
 
+static inline uint8_t photo_clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
+
+static int save_yuv_jpeg(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                         int w, int h, int sy, int sc, int subsamp, int quality) {
+    static void *tjlib = NULL;
+    static void *(*pInit)(void) = NULL;
+    static int (*pComp)(void *, const uint8_t **, int, const int *, int, int, uint8_t **, unsigned long *, int, int) = NULL;
+    static int (*pDest)(void *) = NULL;
+    static void (*pFree)(uint8_t *) = NULL;
+    if (!tjlib) {
+        tjlib = dlopen("/lib/libturbojpeg.so", RTLD_LAZY);
+        if (!tjlib) tjlib = dlopen("/usr/lib/libturbojpeg.so", RTLD_LAZY);
+        if (!tjlib) tjlib = dlopen("libturbojpeg.so.0", RTLD_LAZY);
+        if (tjlib) {
+            pInit = dlsym(tjlib, "tjInitCompress");
+            pComp = dlsym(tjlib, "tjCompressFromYUVPlanes");
+            pDest = dlsym(tjlib, "tjDestroy");
+            pFree = dlsym(tjlib, "tjFree");
+        }
+    }
+    if (!pInit || !pComp || !pDest || !pFree) return -1;
+    void *hnd = pInit();
+    if (!hnd) return -1;
+    const uint8_t *planes[3] = { y, u, v };
+    int strides[3] = { sy, sc, sc };
+    uint8_t *jbuf = NULL;
+    unsigned long jsz = 0;
+    /* subsamp: TJSAMP_422 = 1, TJSAMP_420 = 2 */
+    int rc = pComp(hnd, planes, w, strides, h, subsamp, &jbuf, &jsz, quality, 0);
+    pDest(hnd);
+    if (rc != 0 || !jbuf || jsz == 0) { if (jbuf) pFree(jbuf); return -1; }
+    FILE *f = fopen(path, "wb");
+    if (!f) { pFree(jbuf); return -1; }
+    size_t wr = fwrite(jbuf, 1, (size_t)jsz, f);
+    fclose(f);
+    pFree(jbuf);
+    return (wr == (size_t)jsz) ? 0 : -1;
+}
+
+static double g_photo_prev_y = -100.0;
+static int g_photo_y_stable = 0;
+
+static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
+    if (ext && ext[6] != 0) return;
+    const uint8_t *y = (const uint8_t *)info->vir_addr;
+    uint32_t w = info->width, h = info->height;
+    uint32_t st = (ext && ext[15] >= w && ext[15] <= 8192) ? ext[15] : w;
+    if (!g_photo_path || w < 64 || h < 64) return;
+
+    /* Measure sparse mean luma to wait until ISP AE truly settles */
+    uint64_t ysum = 0;
+    uint32_t ycnt = 0;
+    for (uint32_t j = h / 8; j < h * 7 / 8; j += 16) {
+        const uint8_t *row = y + (size_t)j * st;
+        for (uint32_t i = w / 8; i < w * 7 / 8; i += 16) {
+            ysum += row[i];
+            ycnt++;
+        }
+    }
+    double mean_y = ycnt ? (double)ysum / (double)ycnt : 128.0;
+    g_st_frames++;
+    if (fabs(mean_y - g_photo_prev_y) < 3.0) g_photo_y_stable++;
+    else g_photo_y_stable = 0;
+    g_photo_prev_y = mean_y;
+
+    /* Require >= 6 frames and either 3 consecutive stable frames (and not clipped white) or >= 26 frames */
+    int settled = (g_st_frames >= 6 && g_photo_y_stable >= 2 && mean_y < 230.0);
+    if (!settled && g_st_frames < 26) return;
+    /* Artosyn ISP res 9 (2016x1512): planar YUV420P (I420) with 16-row plane alignment (1512 -> 1520). */
+    uint32_t cs = (ext && ext[16] >= w / 2 && ext[16] <= 4096) ? ext[16] : (st >> 1);
+    uint32_t h_al = (h + 15u) & ~15u;
+    uint32_t ch_al = h_al >> 1;
+    uint32_t y_bytes = st * h_al;
+    int has_uv = (info->data_size >= y_bytes + cs * ch_al * 2);
+    const uint8_t *u = has_uv ? (y + y_bytes) : NULL;
+    const uint8_t *v = has_uv ? (u + (size_t)cs * ch_al) : NULL;
+
+    /* Fast path: full-resolution (2016x1512) JPEG Q90 via firmware libturbojpeg.so */
+    size_t plen = strlen(g_photo_path);
+    if (has_uv && plen >= 4 && strcmp(g_photo_path + plen - 4, ".jpg") == 0) {
+        if (save_yuv_jpeg(g_photo_path, y, u, v, (int)w, (int)h, (int)st, (int)cs, 2 /* TJSAMP_420 */, 90) == 0) {
+            g_photo_w = (int)w; g_photo_h = (int)h; g_photo_rc = 0;
+            __sync_synchronize();
+            g_done = 1;
+            return;
+        }
+    }
+
+    int step = (w >= 1600) ? 2 : 1;
+    int ow = (int)(w / step), oh = (int)(h / step);
+    FILE *f = fopen(g_photo_path, "wb");
+    if (!f) { g_photo_rc = -1; g_done = 1; return; }
+    fprintf(f, "P6\n%d %d\n255\n", ow, oh);
+    uint8_t *row = (uint8_t *)malloc((size_t)ow * 3);
+    if (row) {
+        for (int j = 0; j < oh; j++) {
+            uint32_t sy = (uint32_t)(j * step);
+            uint32_t cy = sy >> 1;
+            for (int i = 0; i < ow; i++) {
+                uint32_t sx = (uint32_t)(i * step);
+                uint32_t cx = sx >> 1;
+                int c = (int)y[(size_t)sy * st + sx] - 16;
+                int d = has_uv ? ((int)u[(size_t)cy * cs + cx] - 128) : 0;
+                int e = has_uv ? ((int)v[(size_t)cy * cs + cx] - 128) : 0;
+                row[i * 3 + 0] = photo_clamp8((298 * c + 409 * e + 128) >> 8);
+                row[i * 3 + 1] = photo_clamp8((298 * c - 100 * d - 208 * e + 128) >> 8);
+                row[i * 3 + 2] = photo_clamp8((298 * c + 516 * d + 128) >> 8);
+            }
+            fwrite(row, 1, (size_t)ow * 3, f);
+        }
+        free(row);
+        g_photo_w = ow; g_photo_h = oh; g_photo_rc = 0;
+    }
+    fclose(f);
+    __sync_synchronize();
+    g_done = 1;
+}
+
 static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
                      int flag, const void *ext, void *handle) {
     (void)arg1; (void)phy; (void)flag;
     if (!g_done && info && info->vir_addr) {
         if (g_stage == ST_META) meta_frame(info);
+        else if (g_stage == ST_PHOTO) photo_frame(info, (const uint32_t *)ext);
         else image_frame(info, (const uint32_t *)ext);
     }
     if (g_rel_frame) g_rel_frame(handle);
@@ -577,6 +698,8 @@ static int run_stage(int stage, int res, int timeout_ms) {
     g_done = 0;
     g_st_frames = 0;
     g_stable = 0;
+    g_photo_prev_y = -100.0;
+    g_photo_y_stable = 0;
     g_last_exp_ns = g_last_gain = 0;
     if (stage == ST_IMAGE) { g_cur_has_img = 0; g_cur_imu_ok = 0; g_cur_still = 0; }
     __sync_synchronize();
@@ -686,8 +809,37 @@ static int run_daemon(void) {
         if (r <= 0) continue;
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) continue;
+        /* Backwards-compatible command peek (25 ms):
+         *   - no input -> legacy ALS probe
+         *   - "PHOTO <path>\n" -> serialized color capture via the same camera owner */
+        char req[256];
+        int is_photo = 0;
+        struct pollfd cpf = {.fd = cfd, .events = POLLIN};
+        if (poll(&cpf, 1, 25) > 0 && (cpf.revents & POLLIN)) {
+            ssize_t rn = read(cfd, req, sizeof(req) - 1);
+            if (rn > 6 && strncmp(req, "PHOTO ", 6) == 0) {
+                req[rn] = 0;
+                char *nl = strpbrk(req + 6, "\r\n");
+                if (nl) *nl = 0;
+                g_photo_path = req + 6;
+                g_photo_rc = -1; g_photo_w = 0; g_photo_h = 0;
+                is_photo = 1;
+            }
+        }
         char resp[128];
-        int len = do_probe(resp, sizeof(resp), 1);
+        int len = 0;
+        if (is_photo) {
+            /* Brief res-2 AE warmup (~0.35s) settles ISP exposure before capturing full-res res-9 */
+            (void)run_stage(ST_META, 2, 1000);
+            int rc = run_stage(ST_PHOTO, 9, 3200);
+            if (rc == 0 && g_photo_rc == 0)
+                len = snprintf(resp, sizeof(resp), "OK %d %d\n", g_photo_w, g_photo_h);
+            else
+                len = snprintf(resp, sizeof(resp), "ERR %d\n", rc);
+            g_photo_path = NULL;
+        } else {
+            len = do_probe(resp, sizeof(resp), 1);
+        }
         if (len > 0) {
             ssize_t wr = write(cfd, resp, (size_t)len);
             (void)wr;
