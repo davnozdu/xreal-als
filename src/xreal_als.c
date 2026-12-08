@@ -447,7 +447,7 @@ static int camera_is_plugged(void) {
  *   res 2  1280x720 30 fps: CF50-COMPRESSED tiles (flag ext[6]=1) whatever
  *          NRRgbCameraInitSetCompression says -> the pixels are NOT an image. Only the
  *          metadata (exp_ns, gain/256) is valid.
- *   res 9  2016x1512 ~12 fps: uncompressed planar YUV 4:2:2 (Y stride ext[15]); a real
+ *   res 9  2016x1512 ~12 fps: uncompressed planar 4:2:0, U/V at Y_end+8448/+779008 (Y stride ext[15]); a real
  *          image, but exp_ns/gain are 0 in this mode.
  * So light is measured in two stages:
  *   A) res 2, pixels ignored: wait until auto-exposure settles, lux = K / (exp*gain).
@@ -549,12 +549,12 @@ static int save_yuv_jpeg(const char *path, const uint8_t *y, const uint8_t *u, c
         uint8_t *dst = rgb + (size_t)j * (size_t)w * 3;
         for (int i = 0; i < w; i++) {
             int cx = i >> 1;
-            int c = (int)ry[i] - 16;
+            int c = (int)ry[i];
             int d = (int)ru[cx] - 128;
             int e = (int)rv[cx] - 128;
-            dst[i * 3 + 0] = photo_clamp8((298 * c + 409 * e + 128) >> 8);
-            dst[i * 3 + 1] = photo_clamp8((298 * c - 100 * d - 208 * e + 128) >> 8);
-            dst[i * 3 + 2] = photo_clamp8((298 * c + 516 * d + 128) >> 8);
+            dst[i * 3 + 0] = photo_clamp8((256 * c + 359 * e + 128) >> 8);
+            dst[i * 3 + 1] = photo_clamp8((256 * c - 88 * d - 183 * e + 128) >> 8);
+            dst[i * 3 + 2] = photo_clamp8((256 * c + 454 * d + 128) >> 8);
         }
     }
     int rc = stbi_write_jpg(path, w, h, 3, rgb, quality) ? 0 : -1;
@@ -591,17 +591,37 @@ static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     /* Require >= 6 frames and either 3 consecutive stable frames (and not clipped white) or >= 26 frames */
     int settled = (g_st_frames >= 6 && g_photo_y_stable >= 2 && mean_y < 230.0);
     if (!settled && g_st_frames < 26) return;
-    /* Artosyn ISP res 9 (2016x1512): planar YUV420P (I420) with 16-row plane alignment (1512 -> 1520). */
+    /* Artosyn ISP res 9 (2016x1512): planar 4:2:0 (CHN_ATTR_..._PLANAR_420), full-range Y.
+     * The planes are NOT contiguous: measured on raw dumps (3 frames, edge correlation with Y),
+     * U starts at Y_end + 8448 and V at Y_end + 779008, chroma stride 1008 (ext[16]/ext[17]).
+     * The second half of the 6 MB buffer is unused. Other sizes: plain I420 guess. */
     uint32_t cs = (ext && ext[16] >= w / 2 && ext[16] <= 4096) ? ext[16] : (st >> 1);
-    uint32_t h_al = (h + 15u) & ~15u;
-    uint32_t ch_al = h_al >> 1;
-    uint32_t y_bytes = st * h_al;
-    int has_uv = (info->data_size >= y_bytes + cs * ch_al * 2);
-    const uint8_t *u = has_uv ? (y + y_bytes) : NULL;
-    const uint8_t *v = has_uv ? (u + (size_t)cs * ch_al) : NULL;
+    size_t y_end = (size_t)st * h;
+    size_t u_off = y_end, v_off = y_end + (size_t)cs * (h / 2);
+    if (w == 2016 && h == 1512 && st == 2016 && cs == 1008) { u_off = y_end + 8448; v_off = y_end + 779008; }
+    int has_uv = (info->data_size >= v_off + (size_t)cs * (h / 2));
+    const uint8_t *u = has_uv ? (y + u_off) : NULL;
+    const uint8_t *v = has_uv ? (y + v_off) : NULL;
 
-    /* Fast path: full-resolution (2016x1512) JPEG Q90 via firmware libturbojpeg.so */
     size_t plen = strlen(g_photo_path);
+    /* Debug: "<path>.raw" dumps the whole buffer, "<path>.raw.txt" the frame header + ext[] */
+    if (plen >= 4 && strcmp(g_photo_path + plen - 4, ".raw") == 0) {
+        FILE *rf = fopen(g_photo_path, "wb");
+        if (rf) { fwrite(y, 1, info->data_size, rf); fclose(rf); }
+        char tp[300];
+        snprintf(tp, sizeof(tp), "%s.txt", g_photo_path);
+        FILE *tf = fopen(tp, "w");
+        if (tf) {
+            fprintf(tf, "w %u h %u stride %u size %u exp %u gain %u\n", w, h, info->stride,
+                    info->data_size, info->exp_ns, info->gain);
+            for (int k = 0; ext && k < 32; k++) fprintf(tf, "ext[%d] %u\n", k, ext[k]);
+            fclose(tf);
+        }
+        g_photo_w = (int)w; g_photo_h = (int)h; g_photo_rc = rf ? 0 : -1;
+        __sync_synchronize();
+        g_done = 1;
+        return;
+    }
     if (has_uv && plen >= 4 && strcmp(g_photo_path + plen - 4, ".jpg") == 0) {
         if (save_yuv_jpeg(g_photo_path, y, u, v, (int)w, (int)h, (int)st, (int)cs, 2 /* TJSAMP_420 */, 90) == 0) {
             g_photo_w = (int)w; g_photo_h = (int)h; g_photo_rc = 0;
@@ -624,12 +644,12 @@ static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
             for (int i = 0; i < ow; i++) {
                 uint32_t sx = (uint32_t)(i * step);
                 uint32_t cx = sx >> 1;
-                int c = (int)y[(size_t)sy * st + sx] - 16;
+                int c = (int)y[(size_t)sy * st + sx];
                 int d = has_uv ? ((int)u[(size_t)cy * cs + cx] - 128) : 0;
                 int e = has_uv ? ((int)v[(size_t)cy * cs + cx] - 128) : 0;
-                row[i * 3 + 0] = photo_clamp8((298 * c + 409 * e + 128) >> 8);
-                row[i * 3 + 1] = photo_clamp8((298 * c - 100 * d - 208 * e + 128) >> 8);
-                row[i * 3 + 2] = photo_clamp8((298 * c + 516 * d + 128) >> 8);
+                row[i * 3 + 0] = photo_clamp8((256 * c + 359 * e + 128) >> 8);
+                row[i * 3 + 1] = photo_clamp8((256 * c - 88 * d - 183 * e + 128) >> 8);
+                row[i * 3 + 2] = photo_clamp8((256 * c + 454 * d + 128) >> 8);
             }
             fwrite(row, 1, (size_t)ow * 3, f);
         }
@@ -806,8 +826,20 @@ static int run_daemon(void) {
         char req[256];
         int is_photo = 0;
         struct pollfd cpf = {.fd = cfd, .events = POLLIN};
+        int photo_res = 9;
         if (poll(&cpf, 1, 25) > 0 && (cpf.revents & POLLIN)) {
             ssize_t rn = read(cfd, req, sizeof(req) - 1);
+            /* Debug: "PHOTOR <res> <path>" captures with another resolution mode */
+            if (rn > 8 && strncmp(req, "PHOTOR ", 7) == 0) {
+                req[rn] = 0;
+                char *sp = NULL;
+                photo_res = (int)strtol(req + 7, &sp, 10);
+                if (sp && *sp == ' ') {
+                    memmove(req, "PHOTO", 5);
+                    memmove(req + 5, sp, strlen(sp) + 1);
+                    rn = (ssize_t)strlen(req);
+                }
+            }
             if (rn > 6 && strncmp(req, "PHOTO ", 6) == 0) {
                 req[rn] = 0;
                 char *nl = strpbrk(req + 6, "\r\n");
@@ -822,7 +854,7 @@ static int run_daemon(void) {
         if (is_photo) {
             /* Brief res-2 AE warmup (~0.35s) settles ISP exposure before capturing full-res res-9 */
             (void)run_stage(ST_META, 2, 1000);
-            int rc = run_stage(ST_PHOTO, 9, 3200);
+            int rc = run_stage(ST_PHOTO, photo_res, photo_res == 9 ? 3200 : 6000);
             if (rc == 0 && g_photo_rc == 0)
                 len = snprintf(resp, sizeof(resp), "OK %d %d\n", g_photo_w, g_photo_h);
             else
