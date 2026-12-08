@@ -599,6 +599,8 @@ static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     size_t y_end = (size_t)st * h;
     size_t u_off = y_end, v_off = y_end + (size_t)cs * (h / 2);
     if (w == 2016 && h == 1512 && st == 2016 && cs == 1008) { u_off = y_end + 8448; v_off = y_end + 779008; }
+    /* 2880x2088 native-pixel crop (snstype 0x83, see photo_hires_set): measured the same way */
+    if (w == 2880 && h == 2088 && st == 2880 && cs == 1440) { u_off = y_end + 8192; v_off = y_end + 1520128; }
     int has_uv = (info->data_size >= v_off + (size_t)cs * (h / 2));
     const uint8_t *u = has_uv ? (y + u_off) : NULL;
     const uint8_t *v = has_uv ? (y + v_off) : NULL;
@@ -659,6 +661,91 @@ static void photo_frame(const als_rgb_frame_t *info, const uint32_t *ext) {
     fclose(f);
     __sync_synchronize();
     g_done = 1;
+}
+
+/* ---- 6 MP photo: native-pixel 2880x2088 crop instead of the 2x2-binned 2016x1512 ----
+ * media_service (libcamera_service) keeps an unordered_map STREAM_TYPE -> StreamAttr built at start
+ * from .rodata; res 9 = STREAM_TYPE 39 "pilot 2016x1512 photo" = {snstype 0x81, 1, 2, 2048, 1512, ...}.
+ * libstream_xreal already supports snstype 0x83 = 2880x2088 without binning (sensor ImgMode 10,
+ * crop_base_on_full_size) and the ISP pools fit it. find_stream_attr() is read at every stream start,
+ * so we flip the heap node of type 39 to {0x83, 2880, 2088} for one PHOTO and flip it back right after.
+ * Nothing on disk changes; a media_service restart simply rebuilds the original table.
+ * (12 MP is not possible: VB pool 2 blocks are 10.66 MB and resizing pools breaks media_service.) */
+static const uint32_t ATTR_BIN[6]   = {39, 0x81, 1, 2, 2048, 1512};
+static const uint32_t ATTR_HIRES[6] = {39, 0x83, 1, 2, 2880, 2088};
+static pid_t g_ms_pid = 0;
+static unsigned long g_ms_node = 0;
+
+static int pid_is_media_service(int pid) {
+    char p[64], comm[32];
+    snprintf(p, sizeof(p), "/proc/%d/comm", pid);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, comm, sizeof(comm) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    comm[n] = 0;
+    return strcmp(comm, "media_service\n") == 0;
+}
+
+static pid_t find_media_service(void) {
+    if (g_ms_pid && pid_is_media_service((int)g_ms_pid)) return g_ms_pid;
+    for (int pid = 2; pid < 32768; pid++)
+        if (pid_is_media_service(pid)) return (pid_t)pid;
+    return 0;
+}
+
+static int ms_node_matches(int memfd, unsigned long addr, const uint32_t *want) {
+    uint32_t cur[6];
+    if (pread(memfd, cur, sizeof(cur), (off_t)addr) != (ssize_t)sizeof(cur)) return 0;
+    return memcmp(cur, want, sizeof(cur)) == 0;
+}
+
+/* Scan the [heap] mapping of media_service for the type-39 node (either state). */
+static unsigned long ms_find_node(pid_t pid, int memfd) {
+    char p[64], line[256];
+    snprintf(p, sizeof(p), "/proc/%d/maps", (int)pid);
+    FILE *m = fopen(p, "r");
+    if (!m) return 0;
+    unsigned long found = 0;
+    while (!found && fgets(line, sizeof(line), m)) {
+        unsigned long lo, hi;
+        if (!strstr(line, "[heap]") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        if (hi <= lo || hi - lo > (64ul << 20)) continue;
+        uint8_t *buf = (uint8_t *)malloc(hi - lo);
+        if (!buf) break;
+        ssize_t r = pread(memfd, buf, hi - lo, (off_t)lo);
+        for (ssize_t i = 0; r > 24 && i + 24 <= r; i += 8) {
+            if (!memcmp(buf + i, ATTR_BIN, 24) || !memcmp(buf + i, ATTR_HIRES, 24)) { found = lo + (unsigned long)i; break; }
+        }
+        free(buf);
+    }
+    fclose(m);
+    return found;
+}
+
+/* hires=1 -> 2880x2088 crop, 0 -> stock binned 2016x1512. Returns 0 when the node is in the wanted state. */
+static int photo_hires_set(int hires) {
+    const uint32_t *want = hires ? ATTR_HIRES : ATTR_BIN;
+    const uint32_t *other = hires ? ATTR_BIN : ATTR_HIRES;
+    pid_t pid = find_media_service();
+    if (!pid) return -1;
+    if (pid != g_ms_pid) { g_ms_pid = pid; g_ms_node = 0; }
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/mem", (int)pid);
+    int fd = open(p, O_RDWR);
+    if (fd < 0) return -1;
+    int rc = -1;
+    /* the cached address is only trusted after its content is verified */
+    if (g_ms_node && !ms_node_matches(fd, g_ms_node, want) && !ms_node_matches(fd, g_ms_node, other)) g_ms_node = 0;
+    if (!g_ms_node) g_ms_node = ms_find_node(pid, fd);
+    if (g_ms_node) {
+        if (ms_node_matches(fd, g_ms_node, want)) rc = 0;
+        else if (ms_node_matches(fd, g_ms_node, other) &&
+                 pwrite(fd, want, 24, (off_t)g_ms_node) == 24 && ms_node_matches(fd, g_ms_node, want)) rc = 0;
+    }
+    close(fd);
+    return rc;
 }
 
 static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
@@ -813,6 +900,8 @@ static int run_daemon(void) {
     }
 
     init_drift_shm();
+    /* a previous instance may have died with the photo stream flipped to 2880x2088 */
+    (void)photo_hires_set(0);
 
     while (!g_stop_daemon) {
         struct pollfd pf = {.fd = sfd, .events = POLLIN};
@@ -854,7 +943,11 @@ static int run_daemon(void) {
         if (is_photo) {
             /* Brief res-2 AE warmup (~0.35s) settles ISP exposure before capturing full-res res-9 */
             (void)run_stage(ST_META, 2, 1000);
-            int rc = run_stage(ST_PHOTO, photo_res, photo_res == 9 ? 3200 : 6000);
+            /* res 9 photos use the 2880x2088 native crop when media_service can be patched;
+             * otherwise (or for PHOTOR debug modes) the stock stream is used. Always restored. */
+            int hires = (photo_res == 9 && photo_hires_set(1) == 0);
+            int rc = run_stage(ST_PHOTO, photo_res, hires ? 8000 : (photo_res == 9 ? 3200 : 6000));
+            if (hires && photo_hires_set(0) != 0) photo_hires_set(0); /* one retry, never leave it flipped */
             if (rc == 0 && g_photo_rc == 0)
                 len = snprintf(resp, sizeof(resp), "OK %d %d\n", g_photo_w, g_photo_h);
             else
