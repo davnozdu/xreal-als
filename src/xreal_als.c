@@ -30,6 +30,8 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +83,7 @@ static int (*g_rel_frame)(void *) = NULL;
 static int (*pGetProp)(const char *, char *, const char *) = NULL;
 
 static volatile int g_stop_daemon = 0;
+static void slog(const char *fmt, ...);
 static volatile int g_done = 0;
 static int    g_target = -1;
 static double g_lux = 0.0, g_ym = 0.0, g_exp_ms = 0.0, g_gain_x = 0.0;
@@ -464,7 +467,56 @@ static int camera_is_plugged(void) {
 #define DARK_REUSE_NS  (75ull * 1000000000ull) /* stage B at most every 75 s when pinned */
 #define DRIFT_MIN_NS   (70ull * 1000000000ull) /* anti-drift picture at most every 70 s */
 
-enum { ST_META = 0, ST_IMAGE = 1, ST_PHOTO = 2 };
+enum { ST_META = 0, ST_IMAGE = 1, ST_PHOTO = 2, ST_STREAM = 3 };
+
+/* ---- общий кадровый буфер для жестов/трекинга (единственный владелец камеры — этот демон) ----
+ * Клиент (htd) просит "STREAM <res>", читает /dev/shm/xreal_frame и не открывает камеру сам. */
+#define STREAM_SHM_PATH "/dev/shm/xreal_frame"
+#define STREAM_SLOT_MAX (2064 * 1552 * 2)        /* Y+UV на слот: хватает на 2016x1512 */
+typedef struct {
+    volatile uint32_t seq;      /* чётный/нечётный = номер слота */
+    uint32_t w, h, stride, uv_stride, y_bytes, uv_bytes, fmt;
+    uint64_t ts_ms;
+} stream_hdr_t;
+#define STREAM_HDR_SIZE 4096
+#define STREAM_SHM_SIZE (STREAM_HDR_SIZE + 2 * STREAM_SLOT_MAX)
+static int      g_stream_on = 0;
+static uint32_t g_stream_res = 2;
+static int      g_stream_fd = -1;
+static uint8_t *g_stream_map = NULL;
+static uint32_t g_stream_seq = 0;
+
+static void stream_shm_open(void) {
+    if (g_stream_map) return;
+    g_stream_fd = open(STREAM_SHM_PATH, O_RDWR | O_CREAT, 0600);
+    if (g_stream_fd < 0) return;
+    if (ftruncate(g_stream_fd, STREAM_SHM_SIZE) != 0) { close(g_stream_fd); g_stream_fd = -1; return; }
+    void *m = mmap(NULL, STREAM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g_stream_fd, 0);
+    if (m == MAP_FAILED) { close(g_stream_fd); g_stream_fd = -1; return; }
+    g_stream_map = (uint8_t *)m;
+    memset(g_stream_map, 0, STREAM_HDR_SIZE);
+}
+static void stream_publish(const uint8_t *y, int w, int h, int st, const uint8_t *uv, int ust) {
+    if (!g_stream_map) return;
+    size_t yb = (size_t)st * h, ub = (size_t)ust * (h / 2);
+    if (yb + ub > STREAM_SLOT_MAX || yb + ub == 0) return;
+    uint32_t slot = (g_stream_seq + 1) & 1u;
+    uint8_t *dst = g_stream_map + STREAM_HDR_SIZE + slot * STREAM_SLOT_MAX;
+    memcpy(dst, y, yb);
+    if (uv) memcpy(dst + yb, uv, ub); else memset(dst + yb, 128, ub);
+    stream_hdr_t *hd = (stream_hdr_t *)g_stream_map;
+    hd->w = (uint32_t)w; hd->h = (uint32_t)h; hd->stride = (uint32_t)st;
+    hd->uv_stride = (uint32_t)ust; hd->y_bytes = (uint32_t)yb; hd->uv_bytes = (uint32_t)ub;
+    hd->fmt = 1;   /* NV12-подобно: Y плоскость + UV плоскость */
+    static int logged;
+    if (!logged) { logged = 1; fprintf(stderr, "[als] stream frame %dx%d st=%d uv=%d\n", w, h, st, ust); }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    hd->ts_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    __sync_synchronize();
+    g_stream_seq = slot;
+    hd->seq = slot + 1;          /* 1 или 2: нечётный/чётный номер слота */
+    __sync_synchronize();
+}
 static volatile int g_stage = ST_META;
 static const char *g_photo_path = NULL;
 static int g_photo_w = 0, g_photo_h = 0, g_photo_rc = -1;
@@ -751,12 +803,24 @@ static int photo_hires_set(int hires) {
     return rc;
 }
 
+static void stream_frame(const als_rgb_frame_t *info) {
+    int w = (int)info->width, h = (int)info->height;
+    int st = info->stride ? (int)info->stride : w;
+    const uint8_t *y = (const uint8_t *)info->vir_addr;
+    size_t y_end = (size_t)st * h;
+    int ust = st / 2;
+    const uint8_t *uv = NULL;
+    if (info->data_size >= y_end + (size_t)ust * (h / 2)) uv = y + y_end;
+    stream_publish(y, w, h, st, uv, ust);
+}
+
 static void on_frame(const als_rgb_frame_t *info, uint32_t arg1, uint64_t phy,
                      int flag, const void *ext, void *handle) {
     (void)arg1; (void)phy; (void)flag;
     if (!g_done && info && info->vir_addr) {
         if (g_stage == ST_META) meta_frame(info);
         else if (g_stage == ST_PHOTO) photo_frame(info, (const uint32_t *)ext);
+        else if (g_stage == ST_STREAM) stream_frame(info);
         else image_frame(info, (const uint32_t *)ext);
     }
     if (g_rel_frame) g_rel_frame(handle);
@@ -794,7 +858,10 @@ static void cam_deinit(void) {
 
 /* One camera session: 0 ok, -1 failed/timeout, -2 no camera */
 static int run_stage(int stage, int res, int timeout_ms) {
-    if (!camera_is_plugged()) { cam_deinit(); return -2; }
+    if (!camera_is_plugged()) {
+        slog("[als] run_stage plugged=0 (stage=%d)", stage);
+        if (stage != ST_STREAM) { cam_deinit(); return -2; }
+    }
     g_stage = stage;
     g_done = 0;
     g_st_frames = 0;
@@ -805,13 +872,48 @@ static int run_stage(int stage, int res, int timeout_ms) {
     if (stage == ST_IMAGE) { g_cur_has_img = 0; g_cur_imu_ok = 0; g_cur_still = 0; }
     __sync_synchronize();
     int rc = cam_init(res);
-    if (rc != 0) return rc;
-    if (pStart() != 0) { cam_deinit(); return -1; }
-    for (int i = 0; i < timeout_ms / 20 && !g_done; i++) usleep(20000);
+    if (rc != 0) { slog("[als] cam_init(%d)=%d", res, rc); return rc; }
+    if (pStart() != 0) { slog("[als] pStart failed"); cam_deinit(); return -1; }
+    if (stage == ST_STREAM) {
+        slog("[als] stream running (plugged=%d)", camera_is_plugged());
+        while (g_stream_on && !g_stop_daemon) usleep(20000);
+        slog("[als] stream stopped");
+    } else {
+        for (int i = 0; i < timeout_ms / 20 && !g_done; i++) usleep(20000);
+    }
     pStop();
     cam_deinit(); /* always release rgbClientServer so other apps / restarts never hit ret:5 */
     __sync_synchronize();
     return g_done ? 0 : -1;
+}
+
+static pthread_t g_stream_th;
+static int g_stream_running = 0;
+
+static void *stream_thread(void *arg) {
+    (void)arg;
+    run_stage(ST_STREAM, (int)g_stream_res, 0);
+    g_stream_running = 0;
+    return NULL;
+}
+static void stream_stop(void) {
+    if (g_stream_running) { g_stream_on = 0; pthread_join(g_stream_th, NULL); g_stream_running = 0; }
+}
+static void slog(const char *fmt, ...) {
+    FILE *f = fopen("/usrdata/opt/var/als_stream.log", "a");
+    if (!f) return;
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
+}
+static void stream_start(uint32_t res) {
+    stream_stop();
+    stream_shm_open();
+    if (!g_stream_map) return;
+    g_stream_res = res;
+    g_stream_on = 1;
+    slog("[als] stream_start res=%u", res);
+    if (pthread_create(&g_stream_th, NULL, stream_thread, NULL) == 0) g_stream_running = 1;
+    else g_stream_on = 0;
 }
 
 static int target_for_lux(double lux) {
@@ -936,7 +1038,24 @@ static int run_daemon(void) {
                     rn = (ssize_t)strlen(req);
                 }
             }
+            if (rn >= 7 && strncmp(req, "STREAM ", 7) == 0) {
+                req[rn] = 0;
+                int res = atoi(req + 7);
+                stream_start((uint32_t)(res >= 0 ? res : 2));
+                char r2[64];
+                int l2 = snprintf(r2, sizeof(r2), "OK STREAM %d\n", res);
+                if (l2 > 0) (void)!write(cfd, r2, (size_t)l2);
+                close(cfd);
+                continue;
+            }
+            if (rn >= 9 && strncmp(req, "STREAMSTOP", 10) == 0) {
+                stream_stop();
+                (void)!write(cfd, "OK STOP\n", 8);
+                close(cfd);
+                continue;
+            }
             if (rn > 6 && strncmp(req, "PHOTO ", 6) == 0) {
+                stream_stop();   /* один владелец камеры: фото важнее потока */
                 req[rn] = 0;
                 char *nl = strpbrk(req + 6, "\r\n");
                 if (nl) *nl = 0;
