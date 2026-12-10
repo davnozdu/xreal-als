@@ -1,5 +1,7 @@
 # xreal-als — Camera Ambient Light Sensor for XREAL One Pro
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Превращает модульную камеру **Sony IMX681 (XREAL Eye)** на очках **XREAL One Pro** в сверхэкономичный импульсный датчик освещённости (ALS) для автоматической регулировки яркости micro-OLED дисплеев (Sony ECX348).
 
 > На плате XREAL One Pro нет отдельного фотодиода (ALS) — датчик приближения `iqs323` (`/dev/cap_sensor`) ёмкостный и определяет только факт ношения очков. Поэтому для измерения освещённости используется камера IMX681 в коротком импульсном режиме, а датчик приближения отвечает за энергосбережение при снятии очков.
@@ -97,3 +99,13 @@ ssh root@169.254.1.1 'chmod 755 /lib/libcamera_service.so.new && mv /lib/libcame
 
 Яркость OLED: полная темнота → 20%, тёмная комната с экраном ноутбука → ~28%, дальше прежняя кривая до 100%. Линзы (EC) в темноте полностью прозрачные.
 Лаунчер опрашивает адаптивно: 25 с после изменения, затем 50 → 100 → до 180 с в темноте (120 с на свету), сразу после надевания очков.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
